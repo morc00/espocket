@@ -1,0 +1,6 @@
+.pio/
+.vscode/
+__pycache__/
+*.luac
+.DS_Store
+super_defines.txt

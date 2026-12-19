@@ -1,0 +1,1248 @@
+diff --git a/src/include/common.h b/src/include/common.h
+index c19f39f..bb267d0 100644
+--- a/src/include/common.h
++++ b/src/include/common.h
+@@ -43,6 +43,7 @@ typedef enum
+     // States below here are special mode states
+     noCrossfire,
+     bleJoystick,
++    espnowLink,       // TX only, the ExpressLRS radio is off and channels go out over ESP-NOW
+     NO_CONFIG_SAVE_STATES,
+     wifiUpdate,
+     serialUpdate,
+diff --git a/src/lib/Backpack/devBackpack.cpp b/src/lib/Backpack/devBackpack.cpp
+index 9618a89..87edf22 100644
+--- a/src/lib/Backpack/devBackpack.cpp
++++ b/src/lib/Backpack/devBackpack.cpp
+@@ -471,7 +471,7 @@ static int timeout()
+ 
+ static int event()
+ {
+-    const bool disabled = config.GetBackpackDisable() || connectionState == bleJoystick || connectionState == wifiUpdate;
++    const bool disabled = config.GetBackpackDisable() || connectionState == bleJoystick || connectionState == espnowLink || connectionState == wifiUpdate;
+     if (GPIO_PIN_BACKPACK_EN != UNDEF_PIN)
+     {
+         // EN should be HIGH to be active
+diff --git a/src/lib/EspNowLink/BindPhrase.h b/src/lib/EspNowLink/BindPhrase.h
+new file mode 100644
+index 0000000..8947519
+--- /dev/null
++++ b/src/lib/EspNowLink/BindPhrase.h
+@@ -0,0 +1,100 @@
++#pragma once
++/*
++ * Bind phrase -> UID, exactly like ExpressLRS does it: the first 6 bytes of
++ * MD5('-DMY_BINDING_PHRASE="<phrase>"')
++ */
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++
++namespace espnowlink {
++
++class Md5
++{
++public:
++    void add(const char *text) { add((const uint8_t *)text, strlen(text)); }
++
++    void add(const uint8_t *data, size_t len)
++    {
++        while (len--)
++        {
++            block[total++ % 64] = *data++;
++            if (total % 64 == 0)
++                transform();
++        }
++    }
++
++    void finish(uint8_t digest[16])
++    {
++        const uint64_t bits = total * 8;
++        const uint8_t one = 0x80;
++        const uint8_t zero = 0;
++        add(&one, 1);
++        while (total % 64 != 56)
++            add(&zero, 1);
++        uint8_t length[8];
++        for (int i = 0; i < 8; i++)
++            length[i] = (uint8_t)(bits >> (8 * i));
++        add(length, 8);
++        for (int i = 0; i < 16; i++)
++            digest[i] = (uint8_t)(state[i / 4] >> (8 * (i % 4)));
++    }
++
++private:
++    uint32_t state[4] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476};
++    uint8_t block[64];
++    uint64_t total = 0;
++
++    void transform()
++    {
++        static const uint32_t K[64] = {
++            0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
++            0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
++            0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
++            0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
++            0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
++            0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
++            0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
++            0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391};
++        static const uint8_t R[16] = {7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21};
++
++        uint32_t w[16];
++        for (int i = 0; i < 16; i++)
++            w[i] = (uint32_t)block[i * 4] | (uint32_t)block[i * 4 + 1] << 8
++                 | (uint32_t)block[i * 4 + 2] << 16 | (uint32_t)block[i * 4 + 3] << 24;
++
++        uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
++        for (int i = 0; i < 64; i++)
++        {
++            uint32_t f;
++            int g;
++            if (i < 16)      { f = (b & c) | (~b & d); g = i; }
++            else if (i < 32) { f = (d & b) | (~d & c); g = (5 * i + 1) % 16; }
++            else if (i < 48) { f = b ^ c ^ d;          g = (3 * i + 5) % 16; }
++            else             { f = c ^ (b | ~d);       g = (7 * i) % 16; }
++            const uint32_t sum = a + f + K[i] + w[g];
++            const uint8_t r = R[(i / 16) * 4 + i % 4];
++            a = d;
++            d = c;
++            c = b;
++            b += (sum << r) | (sum >> (32 - r));
++        }
++        state[0] += a;
++        state[1] += b;
++        state[2] += c;
++        state[3] += d;
++    }
++};
++
++inline void uidFromBindPhrase(const char *phrase, uint8_t uid[6])
++{
++    uint8_t digest[16];
++    Md5 md5;
++    md5.add("-DMY_BINDING_PHRASE=\"");
++    md5.add(phrase);
++    md5.add("\"");
++    md5.finish(digest);
++    memcpy(uid, digest, 6);
++}
++
++} // namespace espnowlink
+diff --git a/src/lib/EspNowLink/EspNowProto.h b/src/lib/EspNowLink/EspNowProto.h
+new file mode 100644
+index 0000000..78ba5b3
+--- /dev/null
++++ b/src/lib/EspNowLink/EspNowProto.h
+@@ -0,0 +1,212 @@
++#pragma once
++/*
++ * ESP-NOW link protocol shared by the ExpressLRS TX module (Pocket) and the bots.
++ * The copy in the bot library and the copy in the ExpressLRS tree must be identical.
++ *
++ * Plain C++11, no Arduino dependency, so it can be unit tested on a PC.
++ *
++ * Identity works like ExpressLRS:
++ *   - bind phrase -> 6 byte UID (MD5 of -DMY_BINDING_PHRASE="phrase", first 6 bytes)
++ *   - model ID    -> the "Receiver" number of the model in EdgeTX
++ * Every packet carries a SipHash-2-4 tag keyed by the UID, so a packet made with a
++ * different bind phrase is dropped. The UID itself is never sent in these packets.
++ * This keeps your gear and other people's gear apart; it is not encryption.
++ */
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++
++namespace espnowlink {
++
++static const uint8_t PROTO_MAGIC0 = 'E';
++static const uint8_t PROTO_MAGIC1 = 'N';
++static const uint8_t PROTO_VERSION = 1;
++
++static const uint8_t NUM_CHANNELS = 16;
++static const uint8_t WIFI_CHANNEL_MIN = 1;
++static const uint8_t WIFI_CHANNEL_MAX = 11;
++
++// Channel values use the CRSF scale: 172 = 988us, 992 = 1500us, 1811 = 2012us
++static const uint16_t CH_MIN = 172;
++static const uint16_t CH_MID = 992;
++static const uint16_t CH_MAX = 1811;
++
++enum PacketType : uint8_t
++{
++    PKT_RC = 1,  // radio -> bot
++    PKT_TLM = 2, // bot -> radio
++};
++
++enum RcFlags : uint8_t
++{
++    RC_ARMED = 1 << 0,
++};
++
++enum TlmFlags : uint8_t
++{
++    TLM_LINKED = 1 << 0,      // this bot is accepting our channels
++    TLM_WRONG_MODEL = 1 << 1, // right bind phrase, but the bot has another model ID
++    TLM_BATTERY = 1 << 2,     // battery fields are valid
++};
++
++struct PacketHeader
++{
++    uint8_t magic0;
++    uint8_t magic1;
++    uint8_t version;
++    uint8_t type;
++} __attribute__((packed));
++
++struct RcPacket
++{
++    PacketHeader h;
++    uint8_t modelId;
++    uint8_t flags;
++    uint8_t wifiChannel; // neighbouring WiFi channels overlap, this tells the bot the real one
++    uint8_t rateHz;
++    uint16_t session; // random per start of the link
++    uint32_t seq;
++    uint16_t ch[NUM_CHANNELS];
++    uint8_t tag[8];
++} __attribute__((packed));
++
++struct TlmPacket
++{
++    PacketHeader h;
++    uint8_t modelId; // the bot's own model ID
++    uint8_t flags;
++    uint8_t uplinkLq;   // 0..100 %
++    int8_t uplinkRssi;  // dBm, 0 = not available
++    uint16_t session;   // session of the radio being answered
++    uint32_t seq;
++    uint16_t batteryMv;
++    uint16_t batteryCa; // current in 10mA steps
++    uint16_t batteryMah;
++    uint8_t batteryPct;
++    char name[12];   // not necessarily null terminated
++    char status[15]; // not necessarily null terminated
++    uint8_t tag[8];
++} __attribute__((packed));
++
++static_assert(sizeof(RcPacket) == 54, "RcPacket layout");
++static_assert(sizeof(TlmPacket) == 56, "TlmPacket layout");
++
++static const size_t MAX_PACKET = sizeof(TlmPacket);
++
++// ---------------------------------------------------------------- SipHash-2-4
++
++inline uint64_t rotl64(uint64_t x, int b) { return (x << b) | (x >> (64 - b)); }
++
++inline uint64_t load64le(const uint8_t *p)
++{
++    uint64_t v = 0;
++    for (int i = 7; i >= 0; i--)
++        v = (v << 8) | p[i];
++    return v;
++}
++
++inline void sipRound(uint64_t &v0, uint64_t &v1, uint64_t &v2, uint64_t &v3)
++{
++    v0 += v1; v1 = rotl64(v1, 13); v1 ^= v0; v0 = rotl64(v0, 32);
++    v2 += v3; v3 = rotl64(v3, 16); v3 ^= v2;
++    v0 += v3; v3 = rotl64(v3, 21); v3 ^= v0;
++    v2 += v1; v1 = rotl64(v1, 17); v1 ^= v2; v2 = rotl64(v2, 32);
++}
++
++inline uint64_t sipHash24(const uint8_t key[16], const uint8_t *data, size_t len)
++{
++    const uint64_t k0 = load64le(key);
++    const uint64_t k1 = load64le(key + 8);
++    uint64_t v0 = k0 ^ 0x736f6d6570736575ULL;
++    uint64_t v1 = k1 ^ 0x646f72616e646f6dULL;
++    uint64_t v2 = k0 ^ 0x6c7967656e657261ULL;
++    uint64_t v3 = k1 ^ 0x7465646279746573ULL;
++
++    const size_t full = len & ~(size_t)7;
++    for (size_t i = 0; i < full; i += 8)
++    {
++        const uint64_t m = load64le(data + i);
++        v3 ^= m;
++        sipRound(v0, v1, v2, v3);
++        sipRound(v0, v1, v2, v3);
++        v0 ^= m;
++    }
++    uint64_t b = (uint64_t)(len & 0xff) << 56;
++    for (size_t i = full; i < len; i++)
++        b |= (uint64_t)data[i] << (8 * (i - full));
++    v3 ^= b;
++    sipRound(v0, v1, v2, v3);
++    sipRound(v0, v1, v2, v3);
++    v0 ^= b;
++    v2 ^= 0xff;
++    for (int i = 0; i < 4; i++)
++        sipRound(v0, v1, v2, v3);
++    return v0 ^ v1 ^ v2 ^ v3;
++}
++
++// ------------------------------------------------------------ signing packets
++
++class Signer
++{
++public:
++    void begin(const uint8_t uid[6])
++    {
++        static const uint8_t label[10] = {'e', 's', 'p', 'n', 'o', 'w', 'l', 'n', 'k', '1'};
++        memcpy(key, uid, 6);
++        memcpy(key + 6, label, sizeof(label));
++    }
++
++    // The tag is always the last 8 bytes of the packet
++    void sign(uint8_t *packet, size_t len) const
++    {
++        const uint64_t tag = sipHash24(key, packet, len - 8);
++        for (int i = 0; i < 8; i++)
++            packet[len - 8 + i] = (uint8_t)(tag >> (8 * i));
++    }
++
++    bool verify(const uint8_t *packet, size_t len) const
++    {
++        const uint64_t tag = sipHash24(key, packet, len - 8);
++        uint8_t diff = 0;
++        for (int i = 0; i < 8; i++)
++            diff |= packet[len - 8 + i] ^ (uint8_t)(tag >> (8 * i));
++        return diff == 0;
++    }
++
++private:
++    uint8_t key[16] = {0};
++};
++
++inline bool headerIs(const uint8_t *data, size_t len, PacketType type, size_t expectedLen)
++{
++    return len == expectedLen && data[0] == PROTO_MAGIC0 && data[1] == PROTO_MAGIC1
++        && data[2] == PROTO_VERSION && data[3] == type;
++}
++
++inline void fillHeader(PacketHeader &h, PacketType type)
++{
++    h.magic0 = PROTO_MAGIC0;
++    h.magic1 = PROTO_MAGIC1;
++    h.version = PROTO_VERSION;
++    h.type = type;
++}
++
++// Copy into a fixed-size, zero-padded, not necessarily terminated field
++inline void packText(char *dst, size_t size, const char *src)
++{
++    memset(dst, 0, size);
++    for (size_t i = 0; i < size && src && src[i]; i++)
++        dst[i] = src[i];
++}
++
++// Copy out of such a field into a terminated string, dst must hold size + 1.
++// ';' is a separator in the handset menu, and non printable characters would draw garbage.
++inline void unpackText(char *dst, const char *src, size_t size)
++{
++    size_t i = 0;
++    for (; i < size && src[i]; i++)
++        dst[i] = (src[i] >= ' ' && src[i] <= '~' && src[i] != ';') ? src[i] : '?';
++    dst[i] = 0;
++}
++
++} // namespace espnowlink
+diff --git a/src/lib/EspNowLink/EspNowTxCore.h b/src/lib/EspNowLink/EspNowTxCore.h
+new file mode 100644
+index 0000000..b250071
+--- /dev/null
++++ b/src/lib/EspNowLink/EspNowTxCore.h
+@@ -0,0 +1,123 @@
++#pragma once
++/*
++ * Radio side of the link: builds RC packets and keeps track of the bot that answers.
++ * No hardware access in here, see devEspNow.cpp for that.
++ */
++#include "EspNowProto.h"
++
++namespace espnowlink {
++
++class TxCore
++{
++public:
++    static const uint32_t LINK_TIMEOUT_MS = 1000;
++    static const uint32_t WRONG_MODEL_TIMEOUT_MS = 2500;
++
++    void begin(const uint8_t uid[6], uint8_t newModelId, uint16_t newSession)
++    {
++        signer.begin(uid);
++        modelId = newModelId;
++        session = newSession;
++        seq = 0;
++        everLinked = false;
++        wrongModelSeen = false;
++        memset(&bot, 0, sizeof(bot));
++        windowExpected = windowReceived = 0;
++        downlinkLq = 0;
++        downlinkRssi = 0;
++    }
++
++    size_t buildRc(RcPacket &p, const uint32_t *channels, bool armed, uint8_t wifiChannel, uint8_t rateHz)
++    {
++        fillHeader(p.h, PKT_RC);
++        p.modelId = modelId;
++        p.flags = armed ? RC_ARMED : 0;
++        p.wifiChannel = wifiChannel;
++        p.rateHz = rateHz;
++        p.session = session;
++        p.seq = ++seq;
++        for (uint8_t i = 0; i < NUM_CHANNELS; i++)
++            p.ch[i] = channels[i] > 2047 ? CH_MID : (uint16_t)channels[i];
++        signer.sign((uint8_t *)&p, sizeof(p));
++        return sizeof(p);
++    }
++
++    // Returns true if this was a valid packet from the bot we are driving
++    bool onPacket(const uint8_t *data, size_t len, int8_t rssi, uint32_t now)
++    {
++        if (!headerIs(data, len, PKT_TLM, sizeof(TlmPacket)) || !signer.verify(data, len))
++            return false;
++
++        TlmPacket p;
++        memcpy(&p, data, sizeof(p));
++        if (p.session != session)
++            return false; // answer to somebody else, or an old one
++
++        if (p.modelId != modelId)
++        {
++            if (p.flags & TLM_WRONG_MODEL)
++            {
++                wrongModelSeen = true;
++                wrongModelMs = now;
++                otherModelId = p.modelId;
++            }
++            return false;
++        }
++        if (!(p.flags & TLM_LINKED))
++            return false;
++
++        const bool wasLinked = linked(now);
++        const uint32_t gap = p.seq - bot.seq;
++        if (wasLinked && (gap == 0 || gap > 0x80000000UL))
++            return false; // duplicate or reordered
++
++        // Downlink quality over a window of about 20 telemetry packets
++        windowExpected += (wasLinked && gap < 100) ? gap : 1;
++        windowReceived++;
++        if (!wasLinked)
++            downlinkLq = 100;
++        if (windowExpected >= 20)
++        {
++            downlinkLq = (uint8_t)(windowReceived * 100 / windowExpected);
++            windowExpected = windowReceived = 0;
++        }
++
++        bot = p;
++        downlinkRssi = rssi;
++        lastTlmMs = now;
++        everLinked = true;
++        return true;
++    }
++
++    bool linked(uint32_t now) const { return everLinked && now - lastTlmMs < LINK_TIMEOUT_MS; }
++
++    bool wrongModel(uint32_t now) const
++    {
++        return !linked(now) && wrongModelSeen && now - wrongModelMs < WRONG_MODEL_TIMEOUT_MS;
++    }
++
++    uint8_t wrongModelId() const { return otherModelId; }
++    const TlmPacket &telemetry() const { return bot; }
++    uint8_t getDownlinkLq() const { return downlinkLq; }
++    int8_t getDownlinkRssi() const { return downlinkRssi; }
++    uint8_t getModelId() const { return modelId; }
++
++private:
++    Signer signer;
++    uint8_t modelId = 0;
++    uint16_t session = 0;
++    uint32_t seq = 0;
++
++    TlmPacket bot;
++    bool everLinked = false;
++    uint32_t lastTlmMs = 0;
++    bool wrongModelSeen = false;
++    uint32_t wrongModelMs = 0;
++    uint8_t otherModelId = 0;
++    uint32_t windowExpected = 0;
++    uint32_t windowReceived = 0;
++    uint8_t downlinkLq = 0;
++    int8_t downlinkRssi = 0;
++};
++
++} // namespace espnowlink
+diff --git a/src/lib/EspNowLink/devEspNow.cpp b/src/lib/EspNowLink/devEspNow.cpp
+new file mode 100644
+index 0000000..48665eb
+--- /dev/null
++++ b/src/lib/EspNowLink/devEspNow.cpp
+@@ -0,0 +1,590 @@
++#include "devEspNow.h"
++
++#if defined(PLATFORM_ESP32) && defined(TARGET_TX)
++
++#include "BindPhrase.h"
++#include "CRSFRouter.h"
++#include "EspNowTxCore.h"
++#include "OTA.h"
++#include "POWERMGNT.h"
++#include "common.h"
++#include "config.h"
++#include "handset.h"
++#include "helpers.h"
++#include "hwTimer.h"
++#include "logging.h"
++#include "rxtx_intf.h"
++
++#include <WiFi.h>
++#include <esp_now.h>
++#include <esp_wifi.h>
++#include <nvs.h>
++
++extern TxConfig config;
++extern volatile bool busyTransmitting;
++
++using namespace espnowlink;
++
++namespace
++{
++
++constexpr uint8_t BROADCAST_MAC[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
++constexpr uint32_t STICKS_STALE_US = 150000; // stop sending if the handset stops talking to us
++constexpr uint32_t HANDSET_TLM_INTERVAL_MS = 200;
++constexpr uint8_t RATES_HZ[] = {25, 50, 100};
++constexpr int8_t POWERS_QDBM[] = {34, 60, 78};  // 8.5, 15, 19.5dBm in 0.25dBm steps
++constexpr uint8_t POWERS_CRSF[] = {1, 2, 3};    // nearest CRSF power enum: 10, 25, 100mW
++
++// Per model, by the Receiver number set in EdgeTX
++struct Settings
++{
++    uint8_t botId;       // 0..63, or BOT_ID_AUTO to use the Receiver number
++    uint8_t wifiChannel; // 1..11
++    uint8_t rateIdx;
++    uint8_t powerIdx;
++    char phrase[EspNowLink::MAX_PHRASE + 1]; // empty = the bind phrase ExpressLRS was flashed with
++};
++constexpr uint8_t BOT_ID_AUTO = 255;
++constexpr uint8_t BOT_ID_MAX = 63;
++const Settings DEFAULTS = {BOT_ID_AUTO, 6, 1, 2, ""};
++
++Settings settings = DEFAULTS;
++TxCore core;
++
++bool espNowSelected = false;  // the protocol, read once at boot
++bool elrsWasLinked = false;   // a receiver was seen since the module started
++bool modelKnown = false;      // the handset told us the model
++uint8_t receiverNumber = 0;
++bool radioRunning = false;    // WiFi + ESP-NOW are up
++bool wifiFailed = false;
++bool leaving = false;         // module is about to reboot
++uint32_t nextSendMs = 0;
++uint32_t lastHandsetTlmMs = 0;
++bool lastLinked = false;
++
++uint8_t effectiveBotId() { return settings.botId == BOT_ID_AUTO ? receiverNumber : settings.botId; }
++
++// ------------------------------------------------------------------- storage
++// Kept apart from the ExpressLRS config, which stock firmware therefore never sees.
++// Flash is read at boot and otherwise only touched while the ExpressLRS radio is shut down,
++// because it stalls both cores.
++
++constexpr char NVS_NAMESPACE[] = "ESPNOW3";
++constexpr char KEY_MODE[] = "mode";
++
++bool loadMode()
++{
++    nvs_handle_t handle;
++    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK)
++        return false; // never used
++    uint8_t value = 0;
++    const bool on = nvs_get_u8(handle, KEY_MODE, &value) == ESP_OK && value == 1;
++    nvs_close(handle);
++    return on;
++}
++
++bool saveMode(bool on)
++{
++    nvs_handle_t handle;
++    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK)
++        return false;
++    const bool ok = nvs_set_u8(handle, KEY_MODE, on ? 1 : 0) == ESP_OK && nvs_commit(handle) == ESP_OK;
++    nvs_close(handle);
++    return ok && loadMode() == on;
++}
++
++void makeKey(char *key, size_t size, char what, uint8_t model) { snprintf(key, size, "%c%u", what, model); }
++
++void loadSettings()
++{
++    settings = DEFAULTS;
++    nvs_handle_t handle;
++    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK)
++        return;
++    char key[8];
++    uint32_t value;
++    makeKey(key, sizeof(key), 's', receiverNumber);
++    if (nvs_get_u32(handle, key, &value) == ESP_OK)
++    {
++        const uint8_t botId = value & 0xFF;
++        settings.botId = botId <= BOT_ID_MAX ? botId : BOT_ID_AUTO;
++        settings.wifiChannel = constrain((value >> 8) & 0xFF, (uint32_t)WIFI_CHANNEL_MIN, (uint32_t)WIFI_CHANNEL_MAX);
++        settings.rateIdx = min((value >> 16) & 0xFF, (uint32_t)(ARRAY_SIZE(RATES_HZ) - 1));
++        settings.powerIdx = min((value >> 24) & 0xFF, (uint32_t)(ARRAY_SIZE(POWERS_QDBM) - 1));
++    }
++    makeKey(key, sizeof(key), 'p', receiverNumber);
++    size_t length = sizeof(settings.phrase);
++    if (nvs_get_str(handle, key, settings.phrase, &length) != ESP_OK)
++        settings.phrase[0] = 0;
++    nvs_close(handle);
++}
++
++bool saveSettings(const Settings &s)
++{
++    nvs_handle_t handle;
++    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK)
++        return false;
++    const uint32_t value = (uint32_t)s.botId | (uint32_t)s.wifiChannel << 8
++                         | (uint32_t)s.rateIdx << 16 | (uint32_t)s.powerIdx << 24;
++    char key[8];
++    makeKey(key, sizeof(key), 's', receiverNumber);
++    bool ok = nvs_set_u32(handle, key, value) == ESP_OK;
++    makeKey(key, sizeof(key), 'p', receiverNumber);
++    ok = ok && nvs_set_str(handle, key, s.phrase) == ESP_OK;
++    ok = ok && nvs_commit(handle) == ESP_OK;
++    nvs_close(handle);
++    return ok;
++}
++
++// -------------------------------------------------------------------- receive
++// The callback runs in the WiFi task, so only copy there and do the work on the loop core
++
++struct RxSlot
++{
++    uint8_t len;
++    int8_t rssi;
++    uint8_t data[MAX_PACKET];
++};
++constexpr uint8_t RX_SLOTS = 8;
++RxSlot rxSlots[RX_SLOTS];
++uint8_t rxHead = 0;
++uint8_t rxCount = 0;
++portMUX_TYPE rxMux = portMUX_INITIALIZER_UNLOCKED;
++
++// The fixed part of an ESP-NOW frame in front of the payload. IDF 4.4 does not pass the RSSI to
++// the callback, but the payload points into the promiscuous packet. Espressif's own esp-now
++// component reads it the same way.
++constexpr size_t ESPNOW_FRAME_HEADER = 39;
++
++void onReceive(const uint8_t *mac, const uint8_t *data, int len)
++{
++    (void)mac;
++    if (len != (int)sizeof(TlmPacket) || data[0] != PROTO_MAGIC0 || data[1] != PROTO_MAGIC1)
++        return;
++    const auto rxCtrl = (const wifi_pkt_rx_ctrl_t *)(data - sizeof(wifi_pkt_rx_ctrl_t) - ESPNOW_FRAME_HEADER);
++    const int rssi = rxCtrl->rssi;
++
++    portENTER_CRITICAL(&rxMux);
++    RxSlot &slot = rxSlots[(rxHead + rxCount) % RX_SLOTS];
++    if (rxCount == RX_SLOTS)
++        rxHead = (rxHead + 1) % RX_SLOTS; // full, drop the oldest
++    else
++        rxCount++;
++    slot.len = len;
++    slot.rssi = (rssi < -10 && rssi > -110) ? rssi : 0;
++    memcpy(slot.data, data, len);
++    portEXIT_CRITICAL(&rxMux);
++}
++
++bool popReceived(RxSlot &out)
++{
++    portENTER_CRITICAL(&rxMux);
++    const bool have = rxCount != 0;
++    if (have)
++    {
++        out = rxSlots[rxHead];
++        rxHead = (rxHead + 1) % RX_SLOTS;
++        rxCount--;
++    }
++    portEXIT_CRITICAL(&rxMux);
++    return have;
++}
++
++// ---------------------------------------------------------------------- radio
++
++void applyRadioSettings()
++{
++    esp_wifi_set_channel(settings.wifiChannel, WIFI_SECOND_CHAN_NONE);
++    esp_wifi_set_max_tx_power(POWERS_QDBM[settings.powerIdx]);
++    // Ask the handset to run its mixer in step with our packets
++    handset->setPacketInterval(1000000 / RATES_HZ[settings.rateIdx]);
++}
++
++bool startRadio()
++{
++    WiFi.persistent(false);
++    if (!WiFi.mode(WIFI_STA))
++        return false;
++    WiFi.setSleep(false);
++    if (esp_now_init() != ESP_OK)
++        return false;
++
++    esp_now_peer_info_t peer = {};
++    memcpy(peer.peer_addr, BROADCAST_MAC, sizeof(BROADCAST_MAC));
++    peer.channel = 0; // whatever channel the radio is on
++    peer.ifidx = WIFI_IF_STA;
++    if (esp_now_add_peer(&peer) != ESP_OK || esp_now_register_recv_cb(onReceive) != ESP_OK)
++    {
++        esp_now_deinit();
++        return false;
++    }
++    applyRadioSettings();
++    return true;
++}
++
++void startSession()
++{
++    uint8_t uid[6];
++    if (settings.phrase[0])
++        uidFromBindPhrase(settings.phrase, uid);
++    else
++        memcpy(uid, UID, sizeof(uid));
++    core.begin(uid, effectiveBotId(), (uint16_t)esp_random());
++    nextSendMs = millis();
++    lastLinked = false;
++}
++
++void useModel()
++{
++    loadSettings();
++    startSession();
++    if (radioRunning)
++        applyRadioSettings();
++}
++
++void shutDownElrs()
++{
++    hwTimer::stop();
++    const uint32_t start = millis();
++    while (busyTransmitting && millis() - start < 50)
++    {
++    }
++    InBindingMode = false;
++    POWERMGNT::setPower(MinPower);
++    Radio.End();
++    setConnectionState(espnowLink); // the rest is done from timeout()
++}
++
++void commitConfig()
++{
++    // The main loop does not save the config in this state, and the module refuses to reboot
++    // while there are unsaved changes. The ExpressLRS radio is off, so saving here is safe.
++    if (config.IsModified())
++        devicesTriggerEvent(config.Commit());
++}
++
++void reboot()
++{
++    leaving = true;
++    commitConfig();
++    EspNowLink::stop();
++    scheduleRebootTime(400);
++}
++
++// ----------------------------------------------------------------------- menu
++
++enum Result : uint8_t
++{
++    RESULT_OK,
++    RESULT_ARMED,
++    RESULT_RECEIVER_CONNECTED,
++    RESULT_RESTART_RADIO, // a receiver was connected earlier, it may still be listening
++    RESULT_SAVE_FAILED,
++    RESULT_NOT_NOW,
++};
++
++Result selectProtocol(bool espNow)
++{
++    if (leaving || espNow == espNowSelected)
++        return RESULT_OK;
++    if (isArmed)
++        return RESULT_ARMED;
++    if (espNow)
++    {
++        if (connectionState == connected)
++            return RESULT_RECEIVER_CONNECTED;
++        // No telemetry does not mean that no aircraft is listening
++        if (elrsWasLinked)
++            return RESULT_RESTART_RADIO;
++        if (connectionState != disconnected && connectionState != awaitingModelId)
++            return RESULT_NOT_NOW;
++        shutDownElrs(); // before the flash is written
++        const bool saved = saveMode(true);
++        reboot(); // also if it was not saved, that brings ExpressLRS back
++        return saved ? RESULT_OK : RESULT_SAVE_FAILED;
++    }
++    if (connectionState != espnowLink)
++        return RESULT_NOT_NOW;
++    if (!saveMode(false))
++        return RESULT_SAVE_FAILED;
++    reboot();
++    return RESULT_OK;
++}
++
++Result changeSettings(const Settings &changed)
++{
++    if (connectionState != espnowLink || leaving || !modelKnown)
++        return RESULT_NOT_NOW;
++    if (isArmed)
++        return RESULT_ARMED;
++    const bool newIdentity = changed.botId != settings.botId || strcmp(changed.phrase, settings.phrase) != 0;
++    if (!saveSettings(changed))
++        return RESULT_SAVE_FAILED;
++    settings = changed;
++    if (newIdentity)
++        startSession();
++    if (radioRunning)
++        applyRadioSettings();
++    return RESULT_OK;
++}
++
++Result setField(uint8_t field, uint8_t value)
++{
++    Settings changed = settings;
++    switch (field)
++    {
++    case 0: changed.botId = value <= BOT_ID_MAX ? value : BOT_ID_AUTO; break;
++    case 1: changed.wifiChannel = constrain(value, WIFI_CHANNEL_MIN, WIFI_CHANNEL_MAX); break;
++    case 2: changed.rateIdx = min(value, (uint8_t)(ARRAY_SIZE(RATES_HZ) - 1)); break;
++    case 3: changed.powerIdx = min(value, (uint8_t)(ARRAY_SIZE(POWERS_QDBM) - 1)); break;
++    default: return RESULT_NOT_NOW;
++    }
++    return changeSettings(changed);
++}
++
++Result setPhrase(const uint8_t *text, size_t length)
++{
++    Settings changed = settings;
++    if (length > EspNowLink::MAX_PHRASE)
++        return RESULT_NOT_NOW;
++    size_t n = 0;
++    while (n < length && text[n] >= ' ' && text[n] <= '~')
++    {
++        changed.phrase[n] = text[n];
++        n++;
++    }
++    changed.phrase[n] = 0;
++    return changeSettings(changed);
++}
++
++void sendToHandset(crsf_addr_e origin, const uint8_t *payload, uint8_t length)
++{
++    uint8_t frame[CRSF_MAX_PACKET_LEN];
++    memcpy(frame + sizeof(crsf_ext_header_t), payload, length);
++    crsfRouter.SetExtendedHeaderAndCrc((crsf_ext_header_t *)frame, CRSF_FRAMETYPE_PARAMETER_SETTINGS_ENTRY,
++                                       CRSF_EXT_FRAME_SIZE(length), origin, CRSF_ADDRESS_CRSF_TRANSMITTER);
++    crsfRouter.deliverMessageTo(origin, (crsf_header_t *)frame);
++}
++
++void sendState(crsf_addr_e origin, Result result)
++{
++    const uint32_t now = millis();
++    const bool running = connectionState == espnowLink && !leaving;
++    const bool linked = running && core.linked(now);
++    uint8_t p[14 + sizeof(TlmPacket::name) + 1] = {EspNowLink::MENU_FIELD_ID, 'S'};
++    p[2] = (espNowSelected ? 1 : 0) | (linked ? 2 : 0) | (isArmed ? 4 : 0)
++         | (running && core.wrongModel(now) ? 8 : 0) | (wifiFailed ? 16 : 0) | (leaving ? 32 : 0)
++         | (connectionState == connected ? 64 : 0) | (modelKnown ? 128 : 0);
++    p[3] = result;
++    p[4] = receiverNumber;
++    p[5] = settings.botId;
++    p[6] = effectiveBotId();
++    p[7] = settings.wifiChannel;
++    p[8] = settings.rateIdx;
++    p[9] = settings.powerIdx;
++    p[10] = core.wrongModelId();
++    p[11] = linked ? core.telemetry().uplinkLq : 0;
++    p[12] = strlen(settings.phrase);
++    p[13] = 0;
++    if (linked)
++        unpackText((char *)p + 14, core.telemetry().name, sizeof(TlmPacket::name));
++    sendToHandset(origin, p, sizeof(p));
++}
++
++void sendPhrase(crsf_addr_e origin)
++{
++    uint8_t p[2 + EspNowLink::MAX_PHRASE + 1] = {EspNowLink::MENU_FIELD_ID, 'P'};
++    strcpy((char *)p + 2, settings.phrase);
++    sendToHandset(origin, p, 2 + strlen(settings.phrase) + 1);
++}
++
++// ---------------------------------------------------------- handset telemetry
++
++void sendTelemetryToHandset(uint32_t now)
++{
++    const bool linked = core.linked(now);
++    const TlmPacket &bot = core.telemetry();
++
++    linkStats.uplink_RSSI_1 = linked && bot.uplinkRssi < 0 ? -bot.uplinkRssi : 0;
++    linkStats.uplink_RSSI_2 = 0;
++    linkStats.uplink_Link_quality = linked ? bot.uplinkLq : 0;
++    linkStats.uplink_SNR = 0;
++    linkStats.active_antenna = 0;
++    linkStats.rf_Mode = 0;
++    linkStats.uplink_TX_Power = POWERS_CRSF[settings.powerIdx];
++    linkStats.downlink_RSSI_1 = linked && core.getDownlinkRssi() < 0 ? -core.getDownlinkRssi() : 0;
++    linkStats.downlink_Link_quality = linked ? core.getDownlinkLq() : 0;
++    linkStats.downlink_SNR = 0;
++
++    CRSF_MK_FRAME_T(crsfLinkStatistics_t) statsFrame;
++    crsfRouter.makeLinkStatisticsPacket(&statsFrame.h);
++    crsfRouter.deliverMessageTo(CRSF_ADDRESS_RADIO_TRANSMITTER, &statsFrame.h);
++
++    if (!linked)
++        return;
++
++    if (bot.flags & TLM_BATTERY)
++    {
++        CRSF_MK_FRAME_T(crsf_sensor_battery_t) batteryFrame = {};
++        batteryFrame.p.voltage = htobe16(bot.batteryMv / 100);
++        batteryFrame.p.current = htobe16(bot.batteryCa / 10);
++        batteryFrame.p.capacity = htobe24(bot.batteryMah);
++        batteryFrame.p.remaining = bot.batteryPct;
++        crsfRouter.SetHeaderAndCrc(&batteryFrame.h, CRSF_FRAMETYPE_BATTERY_SENSOR, CRSF_FRAME_SIZE(sizeof(crsf_sensor_battery_t)));
++        crsfRouter.deliverMessageTo(CRSF_ADDRESS_RADIO_TRANSMITTER, &batteryFrame.h);
++    }
++
++    // Shown by EdgeTX as the FM (flight mode) sensor
++    CRSF_MK_FRAME_T(crsf_flight_mode_t) statusFrame = {};
++    unpackText(statusFrame.p.flight_mode, bot.status, sizeof(bot.status));
++    crsfRouter.SetHeaderAndCrc(&statusFrame.h, CRSF_FRAMETYPE_FLIGHT_MODE, CRSF_FRAME_SIZE(sizeof(crsf_flight_mode_t)));
++    crsfRouter.deliverMessageTo(CRSF_ADDRESS_RADIO_TRANSMITTER, &statusFrame.h);
++}
++
++// --------------------------------------------------------------------- device
++
++int start()
++{
++    espNowSelected = loadMode();
++    return DURATION_NEVER;
++}
++
++int event()
++{
++    if (connectionState == connected)
++        elrsWasLinked = true;
++    return connectionState == espnowLink ? DURATION_IMMEDIATELY : DURATION_NEVER;
++}
++
++int timeout()
++{
++    if (connectionState != espnowLink)
++        return DURATION_NEVER;
++    if (leaving)
++    {
++        commitConfig(); // anything changed at the last moment would block the reboot
++        return 20;
++    }
++
++    if (!radioRunning)
++    {
++        radioRunning = startRadio();
++        if (!radioRunning)
++        {
++            ERRLN("ESP-NOW start failed");
++            wifiFailed = true;
++            return 1000;
++        }
++        wifiFailed = false;
++    }
++
++    const uint32_t now = millis();
++
++    RxSlot slot;
++    while (popReceived(slot))
++        core.onPacket(slot.data, slot.len, slot.rssi, now);
++
++    const uint32_t period = 1000 / RATES_HZ[settings.rateIdx];
++    if ((int32_t)(now - nextSendMs) >= 0)
++    {
++        nextSendMs += period;
++        if ((int32_t)(now - nextSendMs) >= 0)
++            nextSendMs = now + period; // fell behind, do not send a burst
++
++        // If the handset goes quiet then so do we, which makes the bot fail safe
++        if (modelKnown && micros() - handset->GetRCdataLastRecv() < STICKS_STALE_US)
++        {
++            RcPacket packet;
++            const size_t len = core.buildRc(packet, ChannelData, isArmed, settings.wifiChannel, RATES_HZ[settings.rateIdx]);
++            if (esp_now_send(BROADCAST_MAC, (const uint8_t *)&packet, len) == ESP_OK)
++                handset->JustSentRFpacket();
++        }
++    }
++
++    const bool linked = core.linked(now);
++    if (linked != lastLinked || now - lastHandsetTlmMs >= HANDSET_TLM_INTERVAL_MS)
++    {
++        lastLinked = linked;
++        lastHandsetTlmMs = now;
++        sendTelemetryToHandset(now);
++        commitConfig();
++    }
++    return 1;
++}
++
++} // namespace
++
++bool EspNowLink::takeOver()
++{
++    if (connectionState == espnowLink)
++        return true; // already running, or about to reboot with the radio shut down
++    if (!espNowSelected)
++        return false;
++    if (connectionState == noCrossfire || connectionState < MODE_STATES)
++    {
++        shutDownElrs();
++        useModel();
++    }
++    return true;
++}
++
++void EspNowLink::setModel(const uint8_t modelId)
++{
++    const uint8_t number = modelId <= BOT_ID_MAX ? modelId : 0;
++    const bool changed = !modelKnown || number != receiverNumber;
++    receiverNumber = number;
++    modelKnown = true;
++    if (changed && connectionState == espnowLink && !leaving)
++        useModel();
++}
++
++void EspNowLink::handleMenuRequest(const crsf_ext_header_t *message)
++{
++    // payload: MENU_FIELD_ID, command, arguments. frame_size counts type, addresses and CRC too.
++    const int length = (int)message->frame_size - 4;
++    const uint8_t *payload = message->payload;
++    const crsf_addr_e origin = message->orig_addr;
++    if (length < 2)
++        return;
++    Result result = RESULT_OK;
++    switch (payload[1])
++    {
++    case 'S':
++        break;
++    case 'M':
++        result = length >= 3 ? selectProtocol(payload[2] == 1) : RESULT_NOT_NOW;
++        break;
++    case 'F':
++        result = length >= 4 ? setField(payload[2], payload[3]) : RESULT_NOT_NOW;
++        break;
++    case 'W':
++        result = setPhrase(payload + 2, length - 2);
++        break;
++    case 'P':
++        sendPhrase(origin);
++        return;
++    default:
++        return;
++    }
++    sendState(origin, result);
++}
++
++void EspNowLink::stop()
++{
++    if (!radioRunning)
++        return;
++    radioRunning = false;
++    esp_now_unregister_recv_cb();
++    esp_now_deinit();
++    WiFi.mode(WIFI_OFF);
++}
++
++device_t EspNow_device = {
++    .initialize = nullptr,
++    .start = start,
++    .event = event,
++    .timeout = timeout,
++    .subscribe = EVENT_CONNECTION_CHANGED,
++};
++
++#endif
+diff --git a/src/lib/EspNowLink/devEspNow.h b/src/lib/EspNowLink/devEspNow.h
+new file mode 100644
+index 0000000..f9d5738
+--- /dev/null
++++ b/src/lib/EspNowLink/devEspNow.h
+@@ -0,0 +1,38 @@
++#pragma once
++
++#include "device.h"
++#include "targets.h"
++
++#if defined(PLATFORM_ESP32) && defined(TARGET_TX)
++
++#include "crsf_protocol.h"
++
++/*
++ * ESP-NOW as a second protocol of the TX module.
++ *
++ * The module runs either ExpressLRS or ESP-NOW. The choice is made in the RF Link script on the
++ * handset, is stored in flash and is only read at boot. Changing it always reboots the module, so
++ * there is no way for a model change or a lost link to stop a running ExpressLRS transmitter.
++ *
++ * Everything in here must be called from the loop core.
++ */
++namespace EspNowLink
++{
++    constexpr uint8_t MENU_FIELD_ID = 0xE5;
++    constexpr uint8_t MAX_PHRASE = 32;
++
++    // The handset connected. Returns true if ESP-NOW is selected, ExpressLRS must not start then.
++    bool takeOver();
++
++    // The handset told us the Receiver number of the model
++    void setModel(uint8_t modelId);
++
++    void handleMenuRequest(const crsf_ext_header_t *message);
++
++    // Stop using WiFi so that WiFi update or BLE can take over
++    void stop();
++}
++
++extern device_t EspNow_device;
++
++#endif
+diff --git a/src/lib/tx-crsf/TXModuleEndpoint.cpp b/src/lib/tx-crsf/TXModuleEndpoint.cpp
+index 2e1480e..ce9b6b9 100644
+--- a/src/lib/tx-crsf/TXModuleEndpoint.cpp
++++ b/src/lib/tx-crsf/TXModuleEndpoint.cpp
+@@ -10,6 +10,7 @@
+ #include "msp.h"
+ #include "msptypes.h"
+ #include "config.h"
++#include "devEspNow.h"
+ 
+ #if defined(PLATFORM_ESP32)
+ RTC_DATA_ATTR int rtcModelId = 0;
+@@ -24,6 +25,7 @@ void TXModuleEndpoint::begin()
+     {
+         modelId = rtcModelId;
+         ModelUpdateReq();
++        EspNowLink::setModel(modelId);
+     }
+ #endif
+     registerParameters();
+@@ -64,6 +66,7 @@ void TXModuleEndpoint::handleMessage(const crsf_header_t *message)
+         modelId = extMessage->payload[2];
+ #if defined(PLATFORM_ESP32)
+         rtcModelId = modelId;
++        EspNowLink::setModel(modelId); // only notes the number while ExpressLRS is running
+ #endif
+         ModelUpdateReq();
+     }
+@@ -73,6 +76,14 @@ void TXModuleEndpoint::handleMessage(const crsf_header_t *message)
+     {
+         if (packetType == CRSF_FRAMETYPE_PARAMETER_WRITE)
+         {
++#if defined(PLATFORM_ESP32)
++            // Requests of the RF Link script. The ExpressLRS menu never uses this number.
++            if (extMessage->payload[0] == EspNowLink::MENU_FIELD_ID)
++            {
++                EspNowLink::handleMenuRequest(extMessage);
++                return;
++            }
++#endif
+             if (extMessage->payload[0] == 0)
+             {
+                 // special case for elrs linkstat request
+diff --git a/src/lib/tx-crsf/TXModuleParameters.cpp b/src/lib/tx-crsf/TXModuleParameters.cpp
+index 1e1f96f..2211972 100644
+--- a/src/lib/tx-crsf/TXModuleParameters.cpp
++++ b/src/lib/tx-crsf/TXModuleParameters.cpp
+@@ -10,6 +10,7 @@
+ #include "config.h"
+ #include "helpers.h"
+ #include "deferred.h"
++#include "devEspNow.h"
+ #include "msptypes.h"
+ 
+ #define STR_LUA_ALLAUX         "AUX1;AUX2;AUX3;AUX4;AUX5;AUX6;AUX7;AUX8;AUX9;AUX10"
+@@ -499,6 +500,9 @@ void TXModuleEndpoint::handleWifiBle(propertiesCommon *item, uint8_t arg)
+ 
+     case lcsConfirmed:
+       sendCommandResponse(cmd, lcsExecuting, textRunning);
++#if defined(PLATFORM_ESP32)
++      EspNowLink::stop(); // both use the same WiFi/BT radio
++#endif
+       setTargetState();
+       break;
+ 
+diff --git a/src/src/tx_main.cpp b/src/src/tx_main.cpp
+index 34e9065..ee11fd8 100644
+--- a/src/src/tx_main.cpp
++++ b/src/src/tx_main.cpp
+@@ -18,6 +18,7 @@
+ #if defined(PLATFORM_ESP32)
+ #include "devScreen.h"
+ #include "devBLE.h"
++#include "devEspNow.h"
+ #include "devGsensor.h"
+ #include "devThermal.h"
+ #include "devPDET.h"
+@@ -114,6 +115,7 @@ device_affinity_t ui_devices[] = {
+   {&Thermal_device, 0},
+   {&PDET_device, 0},
+ #endif
++  {&EspNow_device, 1},
+ #endif
+   {&VTX_device, 0}
+ };
+@@ -713,6 +715,10 @@ void ICACHE_RAM_ATTR timerCallback()
+ 
+ static void UARTdisconnected()
+ {
++  if (connectionState == espnowLink)
++  {
++    return; // it stops sending by itself when there is no new stick data
++  }
+   hwTimer::stop();
+   setConnectionState(noCrossfire);
+   // Since not going from connected -> disconnected, set LQ=0 to make sure the handset knows we stopped TXing when it comes back
+@@ -722,6 +728,13 @@ static void UARTdisconnected()
+ static void UARTconnected()
+ {
+   webserverPreventAutoStart = true;
++#if defined(PLATFORM_ESP32)
++  // Which protocol to run was decided at boot, nothing but a reboot changes it
++  if (EspNowLink::takeOver())
++  {
++    return;
++  }
++#endif
+   rfModeLastChangedMS = millis(); // force syncspam on first packets
+ 
+   auto index = adjustPacketRateForBaud(config.GetRate());
+@@ -739,6 +752,10 @@ static void UARTconnected()
+ 
+ void ResetPower()
+ {
++  if (connectionState == espnowLink)
++  {
++    return; // the radio is shut down, do not talk to it
++  }
+   // Dynamic Power starts at MinPower unless armed
+   // (user may be turning up the power while flying and dropping the power may compromise the link)
+   if (config.GetDynamicPower())
+@@ -1004,7 +1021,7 @@ void SendUIDOverMSP()
+ 
+ static void EnterBindingMode()
+ {
+-  if (InBindingMode)
++  if (InBindingMode || connectionState == espnowLink)
+       return;
+ 
+   // Disable the TX timer and wait for any TX to complete

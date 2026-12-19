@@ -1,0 +1,22 @@
+name: Build
+
+on: [push, pull_request, workflow_dispatch]
+
+jobs:
+  protocol:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tests/run.py
+
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install platformio
+      # Compile check only. Flash with the ExpressLRS Configurator, which adds the hardware layout.
+      - run: pio run -e Unified_ESP32_2400_TX_via_UART
+        working-directory: firmware/src
